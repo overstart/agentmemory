@@ -23,7 +23,7 @@ import { saveImageToDisk } from "../utils/image-store.js";
 import { withoutObservationSource } from "./observation-source.js";
 import { budgetLiveObservationSource } from "./observation-source-budget.js";
 import { observationEmbedText } from "../state/memory-utils.js";
-import { markCompressionDispatchFailed, pendingCompression } from "./compression-state.js";
+import { compressionRaw, markCompressionDispatchFailed, pendingCompression } from "./compression-state.js";
 import { requestSummaryRefresh } from "./summary-state.js";
 import { scheduleSessionFinalize } from "./session-finalize.js";
 
@@ -267,8 +267,12 @@ export function registerObserveFunction(
       const promptRef = durable || typeof payload.eventId !== "string" ? obsId : payload.eventId;
 
       return withKeyedLock(`obs:${payload.sessionId}`, async () => {
-        const existing = await kv.list<CompressedObservation>(KV.observations(payload.sessionId));
-        const stored = durable ? existing.find((o) => o?.id === obsId) : undefined;
+        const direct = durable
+          ? await kv.get<CompressedObservation>(KV.observations(payload.sessionId), obsId).catch(() => null)
+          : null;
+        const keyed = direct?.id === obsId ? direct : undefined;
+        const existing = keyed ? [] : await kv.list<CompressedObservation>(KV.observations(payload.sessionId));
+        const stored = keyed ?? (durable ? existing.find((o) => o?.id === obsId) : undefined);
         if (stored) {
           if (livePrompt) await recordLivePrompt(kv, payload.sessionId, livePrompt, promptRef);
           await restoreIndexEntries(stored);
@@ -319,7 +323,6 @@ export function registerObserveFunction(
           }
         }
 
-        const autoCompress = isAutoCompressEnabled();
         const finalizeIdleMs = getFinalizeIdleMs();
         if (existingSession && existingSession.status !== "active") {
           const dueAt = Date.now() + finalizeIdleMs;
@@ -333,6 +336,7 @@ export function registerObserveFunction(
         const plannedIds = new Set(plannedVictims.map((o) => o.id));
         const unbudgeted = buildSyntheticCompression(raw);
         const synthetic = budgetLiveObservationSource(unbudgeted, existing.filter((o) => !plannedIds.has(o?.id)));
+        const autoCompress = isAutoCompressEnabled() && compressionRaw(synthetic) !== null;
         if (autoCompress) synthetic.compression = pendingCompression();
         try {
           await kv.set(KV.observations(payload.sessionId), obsId, synthetic);
