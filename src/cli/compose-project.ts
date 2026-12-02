@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { parse, stringify } from "yaml";
 import { MAX_STARTUP_TIMEOUT_MS } from "./readiness.js";
 import { getStateSaveIntervalMs } from "../config.js";
+import { parseOriginList } from "../auth.js";
 
 export interface EngineRuntimePorts {
   restPort: number;
@@ -77,12 +78,12 @@ const AGENTMEMORY_WORKER_ENV_ALLOWLIST = new Set([
   "AGENTMEMORY_CAPTURE_INBOX_MAX", "AGENTMEMORY_CAPTURE_DEAD_MAX", "AGENTMEMORY_CAPTURE_EVENTS_MAX",
   "AGENTMEMORY_CAPTURE_SPOOL", "AGENTMEMORY_CAPTURE_SPOOL_DIR",
   "AGENTMEMORY_CAPTURE_SPOOL_MAX_BYTES", "AGENTMEMORY_CAPTURE_SPOOL_MAX_AGE_HOURS",
-  "AGENTMEMORY_IMPORT_ROOT", "AGENTMEMORY_EXPORT_ROOT", "AGENTMEMORY_GRAPH_WEIGHT",
-  "SUMMARIZE_CHUNK_SIZE", "SUMMARIZE_CHUNK_CONCURRENCY", "AGENTMEMORY_SUMMARY_TIMEOUT_MS",
+  "AGENTMEMORY_IMPORT_ROOT", "AGENTMEMORY_EXPORT_ROOT", "AGENTMEMORY_GRAPH_WEIGHT", "AGENTMEMORY_GRAPH_BUDGET_MS",
+  "SUMMARIZE_CHUNK_SIZE", "SUMMARIZE_CHUNK_CONCURRENCY", "AGENTMEMORY_SUMMARY_TIMEOUT_MS", "AGENTMEMORY_COMPRESS_TIMEOUT_MS",
   "CONSOLIDATION_DECAY_DAYS",
   "CONSOLIDATION_INTERVAL_MS", "AGENTMEMORY_CONSOLIDATION_COOLDOWN_MS",
   "AGENTMEMORY_FOLLOWUP_WINDOW_SECONDS", "GRAPH_EXTRACTION_BATCH_SIZE", "AGENTMEMORY_LLM_NOTHINK",
-  "AGENTMEMORY_REFLECT", "AGENTMEMORY_IMAGE_EMBEDDINGS", "AGENTMEMORY_IMAGE_STORE_MAX_BYTES",
+  "AGENTMEMORY_REFLECT", "AGENTMEMORY_REFLECT_BUDGET_MS", "AGENTMEMORY_IMAGE_EMBEDDINGS", "AGENTMEMORY_IMAGE_STORE_MAX_BYTES",
   "AGENTMEMORY_AUDIT_INDEX_PERSIST", "AGENTMEMORY_INDEX_SAVE_INTERVAL_MS",
   "AGENTMEMORY_VECTOR_BUCKET_SIZE", "AGENTMEMORY_VECTOR_BACKFILL_MAX",
   "AGENTMEMORY_VECTOR_BACKFILL", "AGENTMEMORY_SLOTS", "AGENTMEMORY_PROVIDER", "AGENTMEMORY_VERBOSE",
@@ -258,6 +259,16 @@ export interface ComposeProjectOptions {
   windows?: boolean;
 }
 
+function corsAllowedOrigins(restPort: number, viewerPort: number, env: NodeJS.ProcessEnv): string[] {
+  return [...new Set([
+    `http://localhost:${restPort}`,
+    `http://localhost:${viewerPort}`,
+    `http://127.0.0.1:${restPort}`,
+    `http://127.0.0.1:${viewerPort}`,
+    ...parseOriginList(env["VIEWER_ALLOWED_ORIGINS"]),
+  ])];
+}
+
 export function renderWorkerCompose(options: ComposeProjectOptions): string {
   const { restPort, viewerPort, enginePort } = options.ports;
   const paths = composeProjectPaths(options.dataDir);
@@ -346,10 +357,8 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
     "      default_timeout: 180000",
     "      cors:",
     "        allowed_origins:",
-    `          - ${yamlString(`http://localhost:${restPort}`)}`,
-    `          - ${yamlString(`http://localhost:${viewerPort}`)}`,
-    `          - ${yamlString(`http://127.0.0.1:${restPort}`)}`,
-    `          - ${yamlString(`http://127.0.0.1:${viewerPort}`)}`,
+    ...corsAllowedOrigins(restPort, viewerPort, options.workerEnvironment ?? process.env)
+      .map((origin) => `          - ${yamlString(origin)}`),
     "        allowed_methods: [GET, POST, PUT, DELETE, OPTIONS]",
   );
 
@@ -367,9 +376,12 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
   const explicitWorkerEnvironment = Object.entries(options.workerEnvironmentOverrides ?? options.workerEnvironment ?? {})
     .filter(([key, value]) => value !== undefined && AGENTMEMORY_WORKER_ENV_ALLOWLIST.has(key) && !COMPOSE_RESERVED_ENV.has(key))
     .sort(([left], [right]) => left.localeCompare(right));
+  const dataRootKey = windows ? "APPDATA" : "XDG_DATA_HOME";
+  const dataRoot = (options.workerEnvironment ?? process.env)[dataRootKey];
   lines.push(
     "    environment:",
     ...explicitWorkerEnvironment.map(([key, value]) => `      ${key}: ${yamlString(value!)}`),
+    ...(dataRoot ? [`      ${dataRootKey}: ${yamlString(dataRoot)}`] : []),
     ...(windows ? [`      NoDefaultCurrentDirectoryInExePath: ${yamlString("1")}`] : []),
     `      HOME: ${yamlString(options.homeDir)}`,
     `      PATH: ${yamlString(windows ? windowsWorkerPath(options.nodeBin, options.workerEnvironment?.PATH ?? process.env.PATH) : `${dirname(options.nodeBin)}:/usr/local/bin:/usr/bin:/bin`)}`,

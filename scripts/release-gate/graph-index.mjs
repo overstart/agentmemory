@@ -154,7 +154,7 @@ function environment(p) {
     ...(p.explicitSecret ? { AGENTMEMORY_SECRET: p.explicitSecret } : {}),
     III_REST_PORT: String(p.port), III_VIEWER_PORT: String(p.port + 2),
     III_ENGINE_PORT: String(p.port + 46023), III_ENGINE_URL: `ws://127.0.0.1:${p.port + 3}`, III_NAMESPACE: `agentmemory-${p.port}`, AGENTMEMORY_METRICS_PORT: String(p.port + 6353),
-    LLM_PROVIDER: "none", EMBEDDING_PROVIDER: "none", AGENTMEMORY_GRAPH_WEIGHT: "0.3",
+    LLM_PROVIDER: "none", EMBEDDING_PROVIDER: "none", AGENTMEMORY_GRAPH_WEIGHT: "0.3", AGENTMEMORY_GRAPH_BUDGET_MS: "5000",
     AGENTMEMORY_GRAPH_COMPACT_ON_BOOT: "true", AGENTMEMORY_AUTO_COMPRESS: "false", AGENTMEMORY_SESSION_SWEEP_ENABLED: "false", AGENTMEMORY_FINALIZE_IDLE_MS: "0",
     GRAPH_EXTRACTION_ENABLED: "false", CONSOLIDATION_ENABLED: "false", AGENTMEMORY_REFLECT: "false",
     SNAPSHOT_ENABLED: "true", SNAPSHOT_DIR: join(p.dir, "snapshots"), SNAPSHOT_INTERVAL: "3600",
@@ -272,19 +272,28 @@ async function command(p, args, code = 0, extraEnv = {}) {
   return JSON.parse(result.output);
 }
 const state = (p, id, payload) => p.client.trigger({ function_id: id, payload });
+const indexDigest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("base64url").slice(0, 22);
+const indexScope = (key, generation) => {
+  const index = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".indexOf(key.slice(-1));
+  assert(index >= 0, "Index key does not end in a schema 4 digest");
+  const shard = `${scopes.index}:shard:${index.toString(16).padStart(2, "0")}`;
+  return generation ? `${shard}:generation:${generation}` : shard;
+};
 async function assertEdgeKey(p, source, target, type, expectedIds) {
   const control = await rest(p, "/graph/index");
   assert(control.ready);
-  const scope = control.generation ? `${scopes.index}:generation:${control.generation}` : scopes.index;
-  const posting = createHash("sha256").update(JSON.stringify(`edgeKey\0${JSON.stringify([source, target, type])}`)).digest("hex");
+  const stored = await state(p, "state::get", { scope: control.generation ? `${scopes.control}:generation:${control.generation}` : scopes.control, key: "current" });
+  assert.equal(stored?.schema, 4);
+  const posting = indexDigest(`edgeKey\0${JSON.stringify([source, target, type])}`);
   const key = `${control.buildId}:root:${posting}`;
-  const root = await state(p, "state::get", { scope, key });
-  assert.equal(root?.count, expectedIds.length);
-  const ids = [];
-  let next = root.head;
+  const root = await state(p, "state::get", { scope: indexScope(key, control.generation), key });
+  assert.equal(root?.count ?? 0, expectedIds.length);
+  const ids = [...(root?.ids ?? [])];
+  let next = root?.head ?? null;
   while (next !== null) {
     assert(ids.length < expectedIds.length, "Exact edge posting contains extra or cyclic entries");
-    const entry = await state(p, "state::get", { scope, key: `${control.buildId}:entry:${posting}:${next}` });
+    const entryKey = `${control.buildId}:entry:${posting}:${next}`;
+    const entry = await state(p, "state::get", { scope: indexScope(entryKey, control.generation), key: entryKey });
     assert(entry, "Missing exact edge posting entry");
     ids.push(entry.id); next = entry.next;
   }
@@ -383,10 +392,15 @@ try {
     const job = persisted(primary, scopes.migration).current;
     const control = persisted(primary, scopes.control).current;
     const page = persisted(primary, scopes.manifest)[`${accepted.jobId}:nodes:0`];
-    const data = persisted(primary, scopes.index);
+    const shards = new Map();
+    const record = (key) => {
+      const scope = indexScope(key);
+      if (!shards.has(scope)) shards.set(scope, persisted(primary, scope));
+      return shards.get(scope)[key];
+    };
     return job?.processed === checkpointProcessed && control?.buildId === accepted.buildId && control.nodes === checkpointProcessed &&
       !control.pending && !control.batchPending && page?.ids?.length === checkpointProcessed && page.ids.every((id) =>
-        data[`${accepted.buildId}:record:node:${createHash("sha256").update(JSON.stringify(id)).digest("hex")}`]?.row?.id === id);
+        record(`${accepted.buildId}:record:node:${indexDigest(id)}`)?.row?.id === id);
   });
   assert.equal(primary.traceSummary.get(primary.phase).canonicalLists.length, 0);
   assert.equal(primary.traceSummary.get(primary.phase).snapshotOperations, 0);
